@@ -1,0 +1,887 @@
+{
+  "name": "Quote Assistant (chat site + voice)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "quote-assistant",
+        "responseMode": "responseNode",
+        "options": {
+          "binaryPropertyName": "audio"
+        }
+      },
+      "id": "a845cf6c-ea85-40da-89ad-b2a439e268cf",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -660,
+        300
+      ],
+      "webhookId": "07e5912d-0076-4e69-8b67-5e33b124fde9"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "0392c821-e16d-40f3-a7cb-1ac4b9fe9883",
+              "leftValue": "={{ Object.keys($input.item.binary || {}).length > 0 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "6796db09-1afb-401d-b318-e393610a9f0e",
+      "name": "Is voice?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -440,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ---- Settings ----\nconst MODEL = 'models/gemini-3.5-flash-lite';          // same model as the Gemini nodes\nconst MAX_BYTES = 5 * 1024 * 1024;               // ~60 s of compressed audio\n// ------------------\n\nconst fail = (errorClass, message) => {\n  throw new Error(JSON.stringify({ errorClass, status: null, message, attempts: 1, path: 'voice' }));\n};\n\nconst item = $input.first();\nconst keys = Object.keys(item.binary || {});\nif (!keys.length) fail('BAD_AUDIO', 'No audio file in the request');\n\nconst key = keys[0];\nconst meta = item.binary[key];\nconst mimeType = String(meta.mimeType || 'audio/webm').split(';')[0];\nif (!mimeType.startsWith('audio/') && mimeType !== 'video/webm') fail('BAD_AUDIO', `Not an audio file (${mimeType})`);\n\nconst buffer = await this.helpers.getBinaryDataBuffer(0, key);\nif (buffer.length > MAX_BYTES) fail('AUDIO_TOO_LARGE', `Audio is ${(buffer.length / 1048576).toFixed(1)} MB`);\n\nconst prompt = [\n  'Transcribe this voice note from a window-blinds salesperson, word for word, in English.',\n  'Write numbers as digits and fractions in eighths, e.g. \"forty-eight and three eighths\" -> \"48 3/8\".',\n  'Only write a number when a measurement, quantity or fraction is clearly spoken.',\n  'The word \"for\" is almost always the word \"for\" (e.g. \"dual shade for bedroom\", \"for the kitchen\"),',\n  'NOT the number 4. Never turn a room or place name into a measurement.',\n  'Keep units exactly as spoken (inches, cm, mm, feet). Do not convert anything, and never add a unit that was not said.',\n  'Words that may appear: zebra, dual shade, roller, roman, waterfall, shutter, curtain, cassette, rounded,',\n  'square, bottom rail, fabric wrap, inside mount, outside mount, chain, left chain, right chain, zero gravity,',\n  'wand motor, motorised, Somfy, Golumbia, Dongfeng, Basic Zebra, battery, remote, hub, qty.',\n  'Rooms: bedroom, master bedroom, kids bedroom, guest room, kitchen, living room, lounge, dining room,',\n  'office, study, bathroom, laundry, nursery, hallway, patio.',\n  'Return ONLY the transcript text. If there is no clear speech, return an empty string.',\n].join('\\n');\n\nreturn [{ json: {\n  model: MODEL,\n  mimeType,\n  audioBytes: buffer.length,\n  geminiBody: {\n    contents: [{ role: 'user', parts: [\n      { text: prompt },\n      { inline_data: { mime_type: mimeType, data: buffer.toString('base64') } },\n    ] }],\n    generationConfig: { temperature: 0 },\n  },\n} }];"
+      },
+      "id": "16dd0d6e-14d1-4a16-8b36-f2889c8fcf5d",
+      "name": "Prepare Audio",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -220,
+        80
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://generativelanguage.googleapis.com/v1beta/{{ $json.model }}:generateContent",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googlePalmApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.geminiBody) }}",
+        "options": {
+          "timeout": 20000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "b722cbb4-f68e-4912-bc83-c5fc918ad11f",
+      "name": "Transcribe",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        0,
+        80
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const j = $input.first().json;\nconst fail = (errorClass, status, message) => {\n  throw new Error(JSON.stringify({ errorClass, status, message: String(message).slice(0, 300), attempts: 1, path: 'gemini:transcribe' }));\n};\n\n// Network error / timeout from the Transcribe node\nif (j.error) fail('TRANSCRIPTION_FAILED', null, j.error.message ?? j.error);\n\nconst status = j.statusCode;\nif (status !== 200) {\n  const msg = j.body?.error?.message ?? JSON.stringify(j.body ?? '');\n  fail(status === 503 || status === 429 ? 'TRANSCRIPTION_BUSY' : 'TRANSCRIPTION_FAILED', status, msg);\n}\n\nconst parts = j.body?.candidates?.[0]?.content?.parts || [];\nconst transcript = parts.map(p => p.text || '').join(' ').replace(/\\s+/g, ' ').trim();\nif (transcript.length < 2) fail('EMPTY_TRANSCRIPT', 200, 'No clear speech found');\n\nreturn [{ json: { transcript } }];"
+      },
+      "id": "b5e5fdb2-64bc-4d2a-9424-00f78645a06b",
+      "name": "Use Transcript",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        80
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT state FROM quote_sessions WHERE session_id = $1;",
+        "options": {
+          "queryReplacement": "={{ $('Webhook').first().json.body.sessionId }}"
+        }
+      },
+      "id": "df26b3b3-6cf0-44b5-95ad-c7f5bdf4c05c",
+      "name": "Load State",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        300
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// ---- Settings ----\nconst BASE_URL = 'https://apid.erp.dev.intteq.com/api/blinds';\nconst CUSTOMER_TYPE = 'RETAIL';\nconst MAX_TRIES = 3;\n// ------------------\n\nconst req = $('Webhook').first(0).json;\nconst body = req.body || {};\nconst row = $input.first().json || {};\n\n// The user's ERP token: passed on to every API call, never saved\nconst auth = req.headers?.authorization || '';\nconst accessToken = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';\n\nlet user = {};\ntry {\n  const part = accessToken.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');\n  user = JSON.parse(Buffer.from(part, 'base64').toString('utf8'));\n} catch (e) { /* missing or broken token: the first API call will say so */ }\n\nlet state = row.state || {};\nif (typeof state === 'string') state = JSON.parse(state);\nstate.values = state.values || {};\nstate.stage = state.stage || 'collecting';\n\n// Voice note -> use its transcript; typed message -> use chatInput\nconst isVoice = $('Use Transcript').isExecuted;\nconst transcript = isVoice ? ($('Use Transcript').first(0)?.json?.transcript ?? null) : null;\nconst text = String(isVoice ? transcript : (body.chatInput || '')).trim();\n\n// Answers tapped in the chat site (exact field keys and option values; no AI needed)\nlet formInput = null;\nif (body.form && Array.isArray(body.form.values)) {\n  const vals = body.form.values.slice(0, 30)\n    .filter(x => x && typeof x.fieldKey === 'string' && x.fieldKey.length <= 80\n      && ['string', 'number', 'boolean'].includes(typeof x.value))\n    .map(x => ({ fieldKey: x.fieldKey, value: String(x.value).slice(0, 200) }));\n  if (vals.length) formInput = { values: vals };\n}\n\nif (state.userId && user.sub && state.userId !== user.sub) state = { stage: 'collecting', values: {} };\nstate.userId = user.sub || state.userId || null;\n\n// ---- Cancel / new quote / undo: handled here, without AI or ERP calls ----\n// Typed text and voice transcripts: ignore case and punctuation (\"New quote.\" = \"new quote\")\nconst clean = text.toLowerCase().replace(/[^a-z0-9/\\s]/g, ' ').replace(/\\s+/g, ' ').trim();\nconst YES = /^(?:yes|y|yeah|yep|yup|ok|okay|sure|confirm|do it|yes please|yes cancel(?: it)?|cancel it)$/;\nconst NO = /^(?:no|n|nope|nah|keep|keep it|keep the quote|don t|dont|do not|continue|go on|no thanks)$/;\n// \"cancel\", \"cancel this quote\", \"forget it\", \"never mind\" -- but NOT \"cancel the motor\"\nconst CANCEL = /^(?:please |ok |okay )?(?:cancel|stop|abort|forget|scrap|drop|discard|clear|never ?mind)(?: (?:it|this|that|all|everything|the|my|current|this one|that one))*(?: (?:quote|quotation|order))?(?: please)?$/;\n// \"new quote\", \"start over\", \"cancel this and start a new quote for roller 36 by 72\"\nconst RESTART = /^(?:(?:cancel|forget|scrap|drop)(?: (?:it|this|that|the|quote|this one))* (?:and |then )?)?(?:please |ok |okay )?(?:new quote|new quotation|start (?:a )?new(?: quote| one)?|start over|start again|restart|reset|begin again|another quote)(?: please)?(?: (?:for|with))?\\b(.*)$/;\nconst UNDO = /^(?:please )?(?:undo|undo (?:that|it|cancel|the cancel)|bring (?:it|that|the quote|my quote) back|restore(?: (?:it|the quote|my quote|the last quote|the previous quote))?|go back to (?:the )?(?:last|previous|old) quote)$/;\n\nconst countAnswers = s => Object.keys(s?.values || {}).length + (s?.subTypeCode ? 1 : 0);\nconst snapshot = s => { const c = JSON.parse(JSON.stringify(s)); delete c.previous; delete c.pendingCancel; return c; };\nconst nameOf = s => s?.subTypeName ? `${s.subTypeName} quote` : 'quote';\n// Words of the original text after the matched command (keeps \"48.5\", \"3/8\", commas)\nconst restAfter = (cleanRest) => {\n  const restWords = String(cleanRest || '').trim().split(' ').filter(Boolean).length;\n  const skip = clean.split(' ').filter(Boolean).length - restWords;\n  const toks = text.trim().split(/\\s+/);\n  let used = 0, i = 0;\n  while (i < toks.length && used < skip) {\n    used += toks[i].toLowerCase().replace(/[^a-z0-9/\\s]/g, ' ').trim().split(/\\s+/).filter(Boolean).length;\n    i++;\n  }\n  return toks.slice(i).join(' ').replace(/^[\\s,.:;!-]+/, '').trim();\n};\n\nconst wasPriced = state.stage === 'priced';\nif (state.stage === 'priced' || state.stage === 'cancelled') state.stage = 'collecting';\nconst answers = countAnswers(state);\nconst needsConfirm = answers >= 3 && !wasPriced;   // ask first only when real work would be lost\nlet chatInput = text;\nlet quickReply = null;                              // set = answer now and skip AI/ERP\nconst pending = state.pendingCancel || null;\ndelete state.pendingCancel;\n\nconst doCancel = (mode, rest) => {\n  const prev = countAnswers(state) > 0 ? snapshot(state) : (state.previous || undefined);\n  const undoHint = prev ? ' (Say \"undo\" to bring the last one back.)' : '';\n  state = { stage: 'collecting', values: {}, userId: state.userId, previous: prev };\n  if (rest) { chatInput = rest; return; }           // new details in the same message: carry on\n  if (mode === 'cancel') {\n    state.stage = 'cancelled';\n    quickReply = `Quote cancelled.${undoHint} Tell me the product when you're ready to start a new one.`;\n  } else {\n    quickReply = `Sure, starting a new quote. Which product is it for?${undoHint}`;\n  }\n};\n\nconst restart = formInput ? null : clean.match(RESTART);\nif (pending && YES.test(clean)) {\n  doCancel(pending.mode, pending.rest);\n} else if (pending && NO.test(clean)) {\n  quickReply = state.stage === 'awaiting_confirmation'\n    ? `OK, I've kept your ${nameOf(state)}. Reply \"yes\" to get the price, or tell me what to change.`\n    : `OK, I've kept your ${nameOf(state)}. Carry on where you left off.`;\n} else if (formInput) {\n  // tapped answers: never a cancel / undo command\n} else if (UNDO.test(clean)) {\n  if (state.previous && countAnswers(state.previous) > 0) {\n    const current = countAnswers(state) > 0 ? snapshot(state) : undefined;\n    state = { ...state.previous, userId: state.userId, previous: current };\n    if (state.stage === 'priced' || state.stage === 'cancelled') state.stage = 'collecting';\n    quickReply = state.stage === 'awaiting_confirmation'\n      ? `Your ${nameOf(state)} is back. Reply \"yes\" to get the price, or tell me what to change.`\n      : `Your ${nameOf(state)} is back with ${countAnswers(state)} answers saved. Tell me the next detail.`;\n  } else {\n    quickReply = \"There's no cancelled quote to bring back.\";\n  }\n} else if (CANCEL.test(clean)) {\n  if (answers === 0) quickReply = \"There's no quote in progress. Tell me the product to start one.\";\n  else if (needsConfirm) {\n    state.pendingCancel = { mode: 'cancel', rest: '' };\n    quickReply = `Cancel this ${nameOf(state)}? The ${answers} answers saved so far will be cleared. Reply \"yes\" to cancel or \"no\" to keep it.`;\n  } else doCancel('cancel', '');\n} else if (restart) {\n  const rest = restAfter(restart[1]);\n  if (answers === 0) {\n    if (rest) chatInput = rest; else quickReply = 'Sure. Which product is the new quote for?';\n  } else if (needsConfirm) {\n    state.pendingCancel = { mode: 'restart', rest };\n    quickReply = `Start a new quote? This ${nameOf(state)}'s ${answers} answers will be cleared. Reply \"yes\" to start again or \"no\" to keep it.`;\n  } else doCancel('restart', rest);\n}\n\nreturn [{ json: {\n  config: { baseUrl: BASE_URL, customerType: CUSTOMER_TYPE, maxTries: MAX_TRIES },\n  sessionId: body.sessionId || 'missing-session',\n  chatInput,\n  formInput,                 // tapped answers, or null\n  quickForm: state.pendingCancel\n    ? { type: 'buttons', buttons: [\n        { label: state.pendingCancel.mode === 'cancel' ? 'Yes, cancel' : 'Yes, start new', send: 'yes', primary: true },\n        { label: 'Keep quote', send: 'no' } ] }\n    : null,\n  quickReply,                // not null = answer straight away (cancel, undo, ...)\n  correlationId: `${body.sessionId || 'nosession'}-${Date.now()}`,\n  userName: user.preferred_username || user.name || 'unknown',\n  accessToken,\n  inputType: isVoice ? 'voice' : 'text',\n  transcript,\n  state,\n} }];"
+      },
+      "id": "a0abdd0f-9170-44a7-a153-26af6e715de9",
+      "name": "Init Turn",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ===== API helper (same in Get Product Types, Get Field Definitions, Get Price) =====\nfunction wait(ms) { return new Promise(r => setTimeout(r, ms)); }\n\nasync function callApi(ctx, turn, method, path, body) {\n  const url = turn.config.baseUrl + path;\n  let last = null;\n  for (let attempt = 1; attempt <= turn.config.maxTries; attempt++) {\n    let res;\n    try {\n      res = await ctx.helpers.httpRequest({\n        method, url, body, json: true, timeout: 10000,\n        headers: {\n          'Authorization': `Bearer ${turn.accessToken}`,\n          'X-Correlation-Id': turn.correlationId,\n          'Content-Type': 'application/json',\n        },\n        returnFullResponse: true,\n        ignoreHttpStatusErrors: true,\n      });\n    } catch (e) {\n      last = { errorClass: 'NETWORK_OR_TIMEOUT', status: null, message: e.message, attempts: attempt, path };\n      if (attempt < turn.config.maxTries) { await wait(1000 * 2 ** (attempt - 1)); continue; }\n      break;\n    }\n    const status = res.statusCode;\n    if (status >= 200 && status < 300) return res.body;\n\n    const b = res.body;\n    const message = typeof b === 'object' && b !== null\n      ? (b.detail || b.message || JSON.stringify(b)) : String(b ?? '');\n\n    let errorClass = 'UNEXPECTED_STATUS', retry = false;\n    if (status === 400) errorClass = 'BAD_REQUEST';\n    else if (status === 401) errorClass = 'SESSION_EXPIRED';\n    else if (status === 403) errorClass = 'FORBIDDEN';\n    else if (status === 404) errorClass = path.includes('/simulate') ? 'PRICING_NOT_FOUND' : 'CATALOGUE_NOT_FOUND';\n    else if ([408, 429, 502, 503, 504].includes(status)) { errorClass = 'TEMPORARY'; retry = true; }\n    else if (status >= 500) { errorClass = 'SERVER_ERROR'; retry = attempt < 2; }\n\n    last = { errorClass, status, message: message.slice(0, 500), attempts: attempt, path };\n    if (retry && attempt < turn.config.maxTries) { await wait(1000 * 2 ** (attempt - 1)); continue; }\n    break;\n  }\n  throw new Error(JSON.stringify(last));\n}\n// ===== end of API helper =====\n\nconst turn = $('Init Turn').first(0).json;\nconst productTypes = await callApi(this, turn, 'GET', '/product-catalogue/product-types');\n\nconst catalogue = productTypes.filter(t => t.active).map(t => {\n  const subs = (t.subTypes || []).filter(s => s.active).map(s => s.displayName);\n  return `- ${t.displayName}: ${subs.length ? subs.join(', ') : '(no sub-types yet)'}`;\n}).join('\\n');\n\nreturn [{ json: { ...turn, productTypes, catalogue } }];"
+      },
+      "id": "a0f602d3-42ea-43de-9496-9ecf55e291af",
+      "name": "Get Product Types",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        300
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "052ba35d-ef74-4075-aec7-7d9d6e3374e0",
+              "leftValue": "={{ $json.state.subTypeId }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "687282c6-a3f5-4aca-879c-904b21b2e368",
+      "name": "Product known?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "text": "={{ $('Init Turn').first().json.chatInput }}",
+        "schemaType": "fromJson",
+        "jsonSchemaExample": "{ \"productType\": \"Zebra / Dual Shade\", \"subType\": \"Dual Shade\" }",
+        "options": {
+          "systemPromptTemplate": "=You identify which blind product a salesperson is quoting.\nChoose ONLY from this catalogue (product type: sub-types):\n{{ $('Get Product Types').first().json.catalogue }}\n\nRules:\n- Return names exactly as written in the catalogue.\n- \"zebra\" or \"dual shade\" means \"Zebra / Dual Shade\".\n- If the message does not clearly name a product or sub-type, return an empty string for it.\n- Never guess and never invent a product."
+        }
+      },
+      "id": "6f08a860-0362-418b-8250-a4fca2955963",
+      "name": "Extract Product",
+      "type": "@n8n/n8n-nodes-langchain.informationExtractor",
+      "typeVersion": 1.2,
+      "position": [
+        1320,
+        460
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-3.5-flash-lite",
+        "options": {
+          "temperature": 0
+        }
+      },
+      "id": "40735197-e36c-4f13-886d-44bce41be4d9",
+      "name": "Gemini (Product)",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        1320,
+        680
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const base = $('Get Product Types').first(0).json;\nconst state = JSON.parse(JSON.stringify(base.state));\nconst ext = $('Extract Product').first(0).json.output || {};\n\nconst norm = s => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');\nconst typeList = base.productTypes.filter(t => t.active).map(t => t.displayName).join(', ');\nconst type = base.productTypes.find(t => norm(t.displayName) === norm(ext.productType));\nlet reply = null;\nlet form = null;\nconst choose = labels => ({ type: 'buttons', buttons: labels.map(l => ({ label: l, send: l })) });\nconst activeTypes = base.productTypes.filter(t => t.active).map(t => t.displayName);\n\n// Check 1: main category exists and is active\nif (!ext.productType) {\n  reply = `Which product is this quote for? Available: ${typeList}.`;\n  form = choose(activeTypes);\n} else if (!type || !type.active) {\n  reply = `I couldn't find \"${ext.productType}\". Available: ${typeList}.`;\n  form = choose(activeTypes);\n} else {\n  // Check 2: sub-category belongs to this category and is active\n  const subs = (type.subTypes || []).filter(s => s.active);\n  const subList = subs.map(s => s.displayName).join(', ');\n  if (subs.length === 0) {\n    reply = `${type.displayName} can't be quoted yet (no sub-types are set up). Please choose: ${typeList}.`;\n    form = choose(activeTypes.filter(n => n !== type.displayName));\n  } else {\n    const sub = subs.length === 1 ? subs[0]\n      : subs.find(s => norm(s.displayName) === norm(ext.subType) || norm(s.code) === norm(ext.subType));\n    if (!sub) {\n      reply = ext.subType\n        ? `\"${ext.subType}\" isn't a ${type.displayName} option. Choose one of: ${subList}.`\n        : `Which ${type.displayName} type? Choose one of: ${subList}.`;\n      // Button shows the sub-type; it sends product + sub-type so the AI can't mix them up\n      form = { type: 'buttons', buttons: subs.map(s => ({ label: s.displayName, send: `${type.displayName}: ${s.displayName}` })) };\n    } else {\n      Object.assign(state, {\n        productTypeId: type.id, productTypeName: type.displayName,\n        subTypeId: sub.id, subTypeCode: sub.code, subTypeName: sub.displayName,\n      });\n    }\n  }\n}\nreturn [{ json: { ...base, state, ok: !reply, reply, form: reply ? form : null } }];"
+      },
+      "id": "4e59edcc-bab0-48d0-be04-06642a7ce4d0",
+      "name": "Check Product",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1560,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "d9190657-92bd-4cef-8ce0-fe223fbf5da6",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "be595497-9151-4937-be0f-2a8413980615",
+      "name": "Product OK?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1780,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ===== API helper (same in Get Product Types, Get Field Definitions, Get Price) =====\nfunction wait(ms) { return new Promise(r => setTimeout(r, ms)); }\n\nasync function callApi(ctx, turn, method, path, body) {\n  const url = turn.config.baseUrl + path;\n  let last = null;\n  for (let attempt = 1; attempt <= turn.config.maxTries; attempt++) {\n    let res;\n    try {\n      res = await ctx.helpers.httpRequest({\n        method, url, body, json: true, timeout: 10000,\n        headers: {\n          'Authorization': `Bearer ${turn.accessToken}`,\n          'X-Correlation-Id': turn.correlationId,\n          'Content-Type': 'application/json',\n        },\n        returnFullResponse: true,\n        ignoreHttpStatusErrors: true,\n      });\n    } catch (e) {\n      last = { errorClass: 'NETWORK_OR_TIMEOUT', status: null, message: e.message, attempts: attempt, path };\n      if (attempt < turn.config.maxTries) { await wait(1000 * 2 ** (attempt - 1)); continue; }\n      break;\n    }\n    const status = res.statusCode;\n    if (status >= 200 && status < 300) return res.body;\n\n    const b = res.body;\n    const message = typeof b === 'object' && b !== null\n      ? (b.detail || b.message || JSON.stringify(b)) : String(b ?? '');\n\n    let errorClass = 'UNEXPECTED_STATUS', retry = false;\n    if (status === 400) errorClass = 'BAD_REQUEST';\n    else if (status === 401) errorClass = 'SESSION_EXPIRED';\n    else if (status === 403) errorClass = 'FORBIDDEN';\n    else if (status === 404) errorClass = path.includes('/simulate') ? 'PRICING_NOT_FOUND' : 'CATALOGUE_NOT_FOUND';\n    else if ([408, 429, 502, 503, 504].includes(status)) { errorClass = 'TEMPORARY'; retry = true; }\n    else if (status >= 500) { errorClass = 'SERVER_ERROR'; retry = attempt < 2; }\n\n    last = { errorClass, status, message: message.slice(0, 500), attempts: attempt, path };\n    if (retry && attempt < turn.config.maxTries) { await wait(1000 * 2 ** (attempt - 1)); continue; }\n    break;\n  }\n  throw new Error(JSON.stringify(last));\n}\n// ===== end of API helper =====\n\nconst turn = $input.first().json;\nconst code = encodeURIComponent(turn.state.subTypeCode);\nconst raw = await callApi(this, turn, 'GET', `/field-definitions/sub-type/${code}`);\n\nconst fieldDefs = (raw || []).filter(d => d.active).sort((a, b) => a.displayOrder - b.displayOrder);\nif (!fieldDefs.length) {\n  throw new Error(JSON.stringify({ errorClass: 'NO_FIELD_DEFINITIONS', status: 200,\n    message: `No active field definitions for ${turn.state.subTypeCode}`, attempts: 1 }));\n}\n\nconst schemaText = fieldDefs.filter(d => d.fieldKey !== 'chainLength').map(d => {\n  const opts = (d.options || []).filter(o => o.active);\n  let list = '';\n  if (opts.length && d.dependsOnFieldKey) {\n    const groups = {};\n    for (const o of opts) (groups[o.parentOptionValue] ||= []).push(o.displayLabel);\n    list = Object.entries(groups).map(([p, l]) => `[${p}] ${l.join(', ')}`).join(' | ');\n  } else if (opts.length) {\n    list = opts.map(o => o.displayLabel).join(', ');\n  }\n  return `- ${d.fieldKey} (${d.fieldLabel}; ${d.fieldType}${d.unit ? ', ' + d.unit : ''})${list ? ': ' + list : ''}`;\n}).join('\\n');\n\nreturn [{ json: { ...turn, fieldDefs, schemaText } }];"
+      },
+      "id": "53699f0f-4271-4e18-806c-d35ec990ea2d",
+      "name": "Get Field Definitions",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2000,
+        300
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "text": "={{ $('Init Turn').first().json.chatInput }}",
+        "schemaType": "manual",
+        "inputSchema": "{\n  \"type\": \"object\",\n  \"properties\": {\n    \"intent\": {\n      \"type\": \"string\",\n      \"enum\": [\n        \"provide_details\",\n        \"confirm\",\n        \"new_quote\",\n        \"other\"\n      ]\n    },\n    \"values\": {\n      \"type\": \"array\",\n      \"items\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"fieldKey\": {\n            \"type\": \"string\"\n          },\n          \"value\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"fieldKey\",\n          \"value\"\n        ]\n      }\n    },\n    \"unitProblem\": {\n      \"type\": \"string\"\n    }\n  },\n  \"required\": [\n    \"intent\",\n    \"values\"\n  ]\n}",
+        "options": {
+          "systemPromptTemplate": "=You extract blind quote details from a salesperson's message.\nProduct: {{ $('Get Field Definitions').first().json.state.subTypeName }}\nThe last question asked about: {{ ($('Get Field Definitions').first().json.state.lastQuestionFields || []).join(', ') || 'nothing yet' }}\nCurrent stage: {{ $('Get Field Definitions').first().json.state.stage }}\n\nFields (fieldKey (label; type): allowed options; [parent] groups depend on another field):\n{{ $('Get Field Definitions').first().json.schemaText }}\n\nRules:\n- Only return fields the message actually states. Never fill in defaults or guess.\n- Use the option label exactly as listed.\n- Short answers (\"inside\", \"white\") belong to the fields in the last question.\n- Measurements are INCHES ONLY. Put whole inches in width/height and the rest in\n  widthFraction/heightFraction as one of 0, 1/8, 1/4, 3/8, 1/2, 5/8, 3/4, 7/8\n  (48.5 -> 48 and 1/2; \"48 and three eighths\" -> 48 and 3/8).\n- The message may be a voice transcript: read spoken numbers as numbers\n  (\"sixty\" -> 60, \"forty-eight and three eighths\" -> 48 and 3/8, \"half\" -> 1/2).\n- If a measurement is in cm, mm, metres or feet, do NOT convert it. Leave it out and\n  describe it in unitProblem (e.g. \"width was given as 120 cm\").\n- intent: \"confirm\" if they approve the summary (yes, ok, correct, price it);\n  \"new_quote\" if they want to cancel, drop or abandon this quote or start again\n  (e.g. \"let's drop this one\", \"forget this quote\"); otherwise \"provide_details\" or \"other\"."
+        }
+      },
+      "id": "714ca3f0-ace4-4d8e-b3f7-654390f7565f",
+      "name": "Extract Fields",
+      "type": "@n8n/n8n-nodes-langchain.informationExtractor",
+      "typeVersion": 1.2,
+      "position": [
+        2440,
+        300
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-3.5-flash-lite",
+        "options": {
+          "temperature": 0
+        }
+      },
+      "id": "86be1e70-3305-45fe-b567-6c0c51a0aae9",
+      "name": "Gemini (Fields)",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        2440,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const turn = $('Get Field Definitions').first(0).json;\nconst defs = turn.fieldDefs;\n// Tapped answers arrive as exact values: use them as they are (Extract Fields was skipped)\nconst formInput = $('Init Turn').first(0).json.formInput;\nconst ext = formInput\n  ? { intent: 'provide_details', values: formInput.values }\n  : ($('Extract Fields').first(0).json.output || {});\nconst state = JSON.parse(JSON.stringify(turn.state));\nconst v = state.values;\nconst byKey = Object.fromEntries(defs.map(d => [d.fieldKey, d]));\n\nconst FRACTIONS = { '0': 0, '1/8': 0.125, '1/4': 0.25, '3/8': 0.375, '1/2': 0.5, '5/8': 0.625, '3/4': 0.75, '7/8': 0.875 };\nconst norm = s => String(s ?? '').trim().toLowerCase();\nconst isEmpty = x => x === undefined || x === null || x === '';\n\nif (ext.intent === 'new_quote') {\n  // Keep the old quote one step back, so \"undo\" can restore it\n  const prev = JSON.parse(JSON.stringify(turn.state));\n  delete prev.previous; delete prev.pendingCancel;\n  return [{ json: { ...turn, state: { stage: 'collecting', values: {}, userId: turn.state.userId, previous: prev },\n    action: 'ask', form: null, reply: 'Sure, starting a new quote. Which product is it for? (Say \"undo\" to bring the last one back.)' } }];\n}\n\n// 1. Merge the new values (chainLength is always calculated below)\nlet changed = false;\nfor (const { fieldKey, value } of ext.values || []) {\n  if (!byKey[fieldKey] || fieldKey === 'chainLength') continue;\n  if (isEmpty(value)) {\n    if (formInput && value === '') { delete v[fieldKey]; changed = true; }   // cleared in the edit card\n    continue;\n  }\n  v[fieldKey] = value;\n  changed = true;\n}\nif (changed && state.stage === 'awaiting_confirmation') state.stage = 'collecting';\n\n// 2. Visibility rules\nconst matches = r => {\n  const cur = norm(v[r.conditionFieldKey]);\n  if (r.conditionOperator === 'EQUALS') return cur === norm(r.conditionValue);\n  if (r.conditionOperator === 'NOT_EQUALS') return cur !== norm(r.conditionValue);\n  if (r.conditionOperator === 'IN') return r.conditionValue.split(',').map(norm).includes(cur);\n  return false;\n};\nconst isVisible = d => {\n  const rules = d.visibilityRules || [];\n  const shows = rules.filter(r => r.action === 'SHOW');\n  if (shows.length && !shows.some(matches)) return false;\n  return !rules.some(r => r.action === 'HIDE' && matches(r));\n};\nconst isRequired = d => d.required || (d.visibilityRules || []).some(r => r.action === 'REQUIRE' && matches(r));\n\n// 3. Dependent options (tierCode's parent is \"fabricName:fabricColour\")\nconst optionsFor = d => {\n  let opts = (d.options || []).filter(o => o.active);\n  if (!d.dependsOnFieldKey) return opts;\n  let parent = v[d.dependsOnFieldKey];\n  if (opts.some(o => (o.parentOptionValue || '').includes(':'))) {\n    const grand = byKey[d.dependsOnFieldKey]?.dependsOnFieldKey;\n    parent = `${v[grand]}:${parent}`;\n  }\n  return opts.filter(o => norm(o.parentOptionValue) === norm(parent));\n};\nconst resolve = (d, raw) => optionsFor(d).find(o => norm(o.optionValue) === norm(raw))\n  || optionsFor(d).find(o => norm(o.displayLabel) === norm(raw));\n\nconst problems = [];\nconst missing = [];\nconst bad = [];      // given but invalid: ask again\nif (ext.unitProblem) problems.push(`I can only use inches (${ext.unitProblem}). Please give that measurement in inches.`);\n\n// 4. Check each field in display order\nfor (const d of defs) {\n  const k = d.fieldKey;\n  if (k === 'chainLength') continue;\n  if (!isVisible(d)) { delete v[k]; continue; }\n  if (d.dependsOnFieldKey && isEmpty(v[d.dependsOnFieldKey])) { if (isRequired(d)) delete v[k]; continue; }\n\n  if (isEmpty(v[k])) {\n    const opts = optionsFor(d);\n    if (!isEmpty(d.defaultValue)) v[k] = d.defaultValue;\n    else if (opts.length === 1) v[k] = opts[0].optionValue;\n    else { if (isRequired(d)) missing.push(d); continue; }\n  }\n\n  const raw = v[k];\n  if (d.fieldType === 'WHOLE_NUMBER') {\n    const n = Number(raw), min = d.minValue ?? null, max = d.maxValue ?? null;\n    if (!Number.isInteger(n) || (min !== null && n < min) || (max !== null && n > max)) {\n      problems.push(`${d.fieldLabel} must be a whole number${min !== null ? ` of at least ${min}` : ''}${d.unit ? ' ' + d.unit + 'es' : ''}.`);\n      delete v[k]; bad.push(d);\n    } else v[k] = n;\n  } else if (d.fieldType === 'FRACTION') {\n    if (!(String(raw) in FRACTIONS)) { problems.push(`${d.fieldLabel} must be one of: ${Object.keys(FRACTIONS).join(', ')}.`); delete v[k]; bad.push(d); }\n  } else if (['DROPDOWN', 'DEPENDENT_DROPDOWN'].includes(d.fieldType)) {\n    const hit = resolve(d, raw);\n    if (!hit) { problems.push(`\"${raw}\" isn't a valid ${d.fieldLabel}. Choose one of: ${optionsFor(d).map(o => o.displayLabel).join(', ')}.`); delete v[k]; bad.push(d); }\n    else v[k] = hit.optionValue;\n  } else if (d.fieldType === 'CREATABLE_DROPDOWN') {\n    const hit = resolve(d, raw);\n    if (hit) v[k] = hit.optionValue;\n  }\n}\n\n// 5. Chain length from height (inches, including the fraction)\nconst cl = byKey.chainLength;\nif (cl && isVisible(cl) && Number.isInteger(v.height)) {\n  const h = v.height + (FRACTIONS[v.heightFraction] ?? 0);\n  v.chainLength = h <= 40 ? '20' : h <= 60 ? '30' : h <= 80 ? '40' : h <= 100 ? '50' : '60';\n} else delete v.chainLength;\n\n// 6. What next?\nconst label = (d, val) => (d.options || []).find(o => o.optionValue === val)?.displayLabel ?? val;\nlet action, reply;\nif (problems.length || missing.length) {\n  const ask = [...bad, ...missing].filter((d, i, all) => all.indexOf(d) === i).slice(0, 3);\n  const lines = ask.map(d => {\n    const opts = optionsFor(d).map(o => o.displayLabel);\n    return `\u2022 ${d.fieldLabel}${d.unit ? ' (' + d.unit + 'es)' : ''}${opts.length ? ': ' + opts.join(', ') : ''}`;\n  });\n  state.lastQuestionFields = ask.map(d => d.fieldKey);\n  action = 'ask';\n  // The same questions as data, so the chat site can show buttons and boxes\n  const fieldForm = d => {\n    const t = String(d.fieldType || '').toUpperCase();\n    const opts = optionsFor(d);\n    const base = { key: d.fieldKey, label: d.fieldLabel, unit: d.unit || null, required: isRequired(d) };\n    if (t === 'FRACTION') return { ...base, type: 'fraction', options: Object.keys(FRACTIONS).map(f => ({ value: f, label: f })) };\n    if (opts.length) return { ...base, type: 'choice', allowOther: t === 'CREATABLE_DROPDOWN',\n      options: opts.map(o => ({ value: o.optionValue, label: o.displayLabel })) };\n    if (t.includes('NUMBER') || t === 'DECIMAL') return { ...base, type: 'number', integer: t === 'WHOLE_NUMBER',\n      min: d.minValue ?? null, max: d.maxValue ?? null };\n    if (/BOOL|CHECK|TOGGLE|SWITCH|YES_NO/.test(t)) return { ...base, type: 'yesno',\n      options: [{ value: 'true', label: 'Yes' }, { value: 'false', label: 'No' }] };\n    return { ...base, type: 'text' };\n  };\n  var form = ask.length ? { type: 'fields', fields: ask.map(fieldForm) } : null;\n  reply = [...problems, ask.length ? 'Please tell me:\\n' + lines.join('\\n') : ''].filter(Boolean).join('\\n\\n');\n} else if (state.stage === 'awaiting_confirmation' && ext.intent === 'confirm') {\n  action = 'price';\n} else {\n  state.stage = 'awaiting_confirmation';\n  state.lastQuestionFields = [];\n  const f = (w, fr) => `${w}${fr && fr !== '0' ? ' ' + fr : ''} in`;\n  const rows = defs.filter(d => !isEmpty(v[d.fieldKey]) && !['width', 'widthFraction', 'height', 'heightFraction'].includes(d.fieldKey))\n    .map(d => `\u2022 ${d.fieldLabel}: ${label(d, v[d.fieldKey])}${d.fieldKey === 'chainLength' ? ' in (set from height)' : ''}`);\n  action = 'confirm';\n  // \"Change something\" opens every detail, grouped into sections and pre-filled\n  const SECTIONS = [\n    ['Size & mount', /^(width|height)(fraction)?$|mount|qty|quantity|room|location|window/i],\n    ['Fabric', /fabric(?!.*wrap)|colourway|colorway|tier|^type$|material|opacity/i],\n    ['Cassette', /cassette|headrail|valance|fascia/i],\n    ['Control & finish', /control|chain|motor|remote|wand|lift|rail|wrap|side|operation|bracket|finish/i],\n  ];\n  const sectionOf = d => d.sectionName || d.groupName || d.section\n    || (SECTIONS.find(([, re]) => re.test(d.fieldKey) || re.test(d.fieldLabel)) || ['Other details'])[0];\n  const editField = d => {\n    const t = String(d.fieldType || '').toUpperCase();\n    const k = d.fieldKey;\n    const base = { key: k, label: d.fieldLabel, unit: d.unit || null, required: isRequired(d),\n      value: isEmpty(v[k]) ? '' : String(v[k]), dependsOn: d.dependsOnFieldKey || null };\n    if (k === 'chainLength') return { ...base, type: 'readonly', note: 'set from height', display: v.chainLength ? `${v.chainLength} in` : '' };\n    if (t === 'FRACTION') return { ...base, type: 'fraction', options: Object.keys(FRACTIONS).map(f => ({ value: f, label: f })) };\n    const all = (d.options || []).filter(o => o.active);\n    if (all.length) return { ...base, type: 'choice', allowOther: t === 'CREATABLE_DROPDOWN',\n      parentPair: all.some(o => (o.parentOptionValue || '').includes(':')),\n      grandKey: d.dependsOnFieldKey ? (byKey[d.dependsOnFieldKey]?.dependsOnFieldKey || null) : null,\n      options: all.map(o => ({ value: o.optionValue, label: o.displayLabel, parent: o.parentOptionValue ?? null })) };\n    if (t.includes('NUMBER') || t === 'DECIMAL') return { ...base, type: 'number', integer: t === 'WHOLE_NUMBER',\n      min: d.minValue ?? null, max: d.maxValue ?? null };\n    if (/BOOL|CHECK|TOGGLE|SWITCH|YES_NO/.test(t)) return { ...base, type: 'yesno',\n      options: [{ value: 'true', label: 'Yes' }, { value: 'false', label: 'No' }] };\n    return { ...base, type: 'text' };\n  };\n  const groups = {};\n  for (const d of defs) {\n    if (!isVisible(d)) continue;\n    if (d.dependsOnFieldKey && isEmpty(v[d.dependsOnFieldKey])) continue;\n    (groups[sectionOf(d)] ||= []).push(editField(d));\n  }\n  const order = [...SECTIONS.map(s => s[0]), 'Other details'];\n  const sections = Object.keys(groups)\n    .sort((a, b) => (order.indexOf(a) + 1 || 99) - (order.indexOf(b) + 1 || 99))\n    .map(title => ({ title, fields: groups[title] }));\n  var form = { type: 'buttons', buttons: [\n    { label: 'Yes, get the price', send: 'yes', primary: true },\n    { label: 'Change something', send: null, edit: true } ],   // edit: opens the edit card below\n    edit: { title: state.subTypeName || 'this', sections } };\n  reply = `Please check this ${state.subTypeName} quote:\\n\u2022 Size: ${f(v.width, v.widthFraction)} W \u00d7 ${f(v.height, v.heightFraction)} H\\n${rows.join('\\n')}\\n\\nReply \"yes\" to get the price, or tell me what to change.`;\n}\n\nreturn [{ json: { ...turn, state, action, reply, form: typeof form === 'undefined' ? null : form } }];"
+      },
+      "id": "1d5d985c-d524-480b-aa4e-400b7b7f3c3b",
+      "name": "Validate Attributes",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2660,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "3ee119b4-d788-48a6-9157-57ecfe1f3474",
+              "leftValue": "={{ $json.action }}",
+              "rightValue": "price",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "4c158aec-89b6-4b35-829f-8efbb0c089a0",
+      "name": "Ready to price?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2880,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ===== API helper (same in Get Product Types, Get Field Definitions, Get Price) =====\nfunction wait(ms) { return new Promise(r => setTimeout(r, ms)); }\n\nasync function callApi(ctx, turn, method, path, body) {\n  const url = turn.config.baseUrl + path;\n  let last = null;\n  for (let attempt = 1; attempt <= turn.config.maxTries; attempt++) {\n    let res;\n    try {\n      res = await ctx.helpers.httpRequest({\n        method, url, body, json: true, timeout: 10000,\n        headers: {\n          'Authorization': `Bearer ${turn.accessToken}`,\n          'X-Correlation-Id': turn.correlationId,\n          'Content-Type': 'application/json',\n        },\n        returnFullResponse: true,\n        ignoreHttpStatusErrors: true,\n      });\n    } catch (e) {\n      last = { errorClass: 'NETWORK_OR_TIMEOUT', status: null, message: e.message, attempts: attempt, path };\n      if (attempt < turn.config.maxTries) { await wait(1000 * 2 ** (attempt - 1)); continue; }\n      break;\n    }\n    const status = res.statusCode;\n    if (status >= 200 && status < 300) return res.body;\n\n    const b = res.body;\n    const message = typeof b === 'object' && b !== null\n      ? (b.detail || b.message || JSON.stringify(b)) : String(b ?? '');\n\n    let errorClass = 'UNEXPECTED_STATUS', retry = false;\n    if (status === 400) errorClass = 'BAD_REQUEST';\n    else if (status === 401) errorClass = 'SESSION_EXPIRED';\n    else if (status === 403) errorClass = 'FORBIDDEN';\n    else if (status === 404) errorClass = path.includes('/simulate') ? 'PRICING_NOT_FOUND' : 'CATALOGUE_NOT_FOUND';\n    else if ([408, 429, 502, 503, 504].includes(status)) { errorClass = 'TEMPORARY'; retry = true; }\n    else if (status >= 500) { errorClass = 'SERVER_ERROR'; retry = attempt < 2; }\n\n    last = { errorClass, status, message: message.slice(0, 500), attempts: attempt, path };\n    if (retry && attempt < turn.config.maxTries) { await wait(1000 * 2 ** (attempt - 1)); continue; }\n    break;\n  }\n  throw new Error(JSON.stringify(last));\n}\n// ===== end of API helper =====\n\nconst t = $input.first().json;\nconst v = t.state.values;\nconst TOP_LEVEL = ['width', 'widthFraction', 'height', 'heightFraction', 'qty'];\n\n// productAttributes built exactly like the ERP's buildProductAttributes():\n// \"true\"/\"false\" -> booleans, number-like values -> numbers, hidden fields -> \"\"\nconst attrs = { productSubTypeId: t.state.subTypeId };\nfor (const d of t.fieldDefs) {\n  if (TOP_LEVEL.includes(d.fieldKey)) continue;\n  const val = v[d.fieldKey];\n  if (val === undefined || val === null || val === '') { attrs[d.fieldKey] = ''; continue; }\n  if (val === 'true' || val === true) attrs[d.fieldKey] = true;\n  else if (val === 'false' || val === false) attrs[d.fieldKey] = false;\n  else if (!isNaN(Number(val))) attrs[d.fieldKey] = Number(val);\n  else attrs[d.fieldKey] = val;\n}\n\nconst simulateBody = {\n  productSubTypeId: t.state.subTypeId,\n  customerType: t.config.customerType,\n  fabricId: null,\n  width: v.width,\n  widthFraction: v.widthFraction ?? '0',\n  height: v.height,\n  heightFraction: v.heightFraction ?? '0',\n  qty: v.qty ?? 1,\n  productAttributes: JSON.stringify(attrs),\n  widthMm: 0,\n  heightMm: 0,\n};\n\nconst r = await callApi(this, t, 'POST', '/pricing-rules/simulate', simulateBody);\n\nif (r?.unitPrice == null || r?.lineTotal == null) {\n  throw new Error(JSON.stringify({ errorClass: 'BAD_RESPONSE', status: 200,\n    message: 'simulate returned no unitPrice or lineTotal', attempts: 1, path: '/pricing-rules/simulate' }));\n}\n\nconst money = n => `$${Number(n).toFixed(2)}`;\nconst reply = [\n  `Price for ${v.qty ?? 1} \u00d7 ${t.state.subTypeName}:`,\n  `\u2022 Unit price: ${money(r.unitPrice)}`,\n  `\u2022 Line total: ${money(r.lineTotal)}`,\n  '',\n  `Charged area: ${r.pricingSqFt} sq ft (actual ${r.actualSqFt} sq ft; minimum and size allowances applied) \u00d7 ${money(r.pricePerSqFt)} per sq ft, tier ${r.fabricGroup}.`,\n  '',\n  'Tell me what to change to re-price, or say \"new quote\".',\n].join('\\n');\n\nconst state = { ...t.state, stage: 'priced',\n  lastSimulate: { request: simulateBody, response: r, at: new Date().toISOString() } };\n\nreturn [{ json: { ...t, state, reply, form: null,\n  price: { unitPrice: Number(r.unitPrice), lineTotal: Number(r.lineTotal), currency: 'USD' } } }];"
+      },
+      "id": "7acff9b7-4f40-4ed5-9583-393248e1f189",
+      "name": "Get Price",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3100,
+        200
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// The turn: from Init Turn, or (if it never ran, e.g. transcription failed) a minimal one\nconst turn = ($('Init Turn').isExecuted ? $('Init Turn').first(0)?.json : null) ?? (() => {\n  const b = $('Webhook').first(0).json.body || {};\n  const sid = b.sessionId || 'missing-session';\n  return { sessionId: sid, correlationId: `${sid}-${Date.now()}`, userName: 'unknown', state: null };\n})();\n// first(0) = the node's SUCCESS output. Without the 0, n8n may read the error output\n// (because that one is wired to this node) and find nothing there.\nconst isVoice = $('Prepare Audio').isExecuted;\nconst transcript = $('Use Transcript').isExecuted ? ($('Use Transcript').first(0)?.json?.transcript ?? null) : null;\nconst j = $input.first().json;\n\n// The API helper throws JSON; n8n may add text such as \" [line 40]\" around it\nconst raw = typeof j.error === 'string' ? j.error : (j.error?.message ?? j.message ?? JSON.stringify(j));\nlet info = null;\ntry { info = JSON.parse(raw.match(/\\{[\\s\\S]*\\}/)[0]); } catch (e) { info = null; }\nif (!info || !info.errorClass) {\n  info = { errorClass: 'PROCESSING_ERROR', status: null, message: raw, attempts: null };\n}\n\nconst saved = 'Your answers are saved.';\nconst map = {\n  SESSION_EXPIRED:      [`Your ERP sign-in has expired. Please sign in again and resend your last message. ${saved}`, null, null],\n  NETWORK_OR_TIMEOUT:   [`The pricing system isn't responding right now. ${saved} Please try again in a minute.`, 'CRITICAL', 'dev'],\n  TEMPORARY:            [`The pricing system is busy. ${saved} Please try again in a minute.`, 'CRITICAL', 'dev'],\n  SERVER_ERROR:         [`I couldn't get a result for these choices. Please check the motor and accessory choices, or try again. ${saved}`, 'WARNING', 'dev'],\n  BAD_REQUEST:          [`The pricing system rejected some details: ${info.message}. Please check them. ${saved}`, 'WARNING', 'dev'],\n  FORBIDDEN:            [`Your account isn't allowed to use pricing for this product. Support has been alerted.`, 'WARNING', 'dev'],\n  CATALOGUE_NOT_FOUND:  [`This product's setup couldn't be found. Please say \"new quote\" and choose the product again.`, 'WARNING', 'catalogue'],\n  NO_FIELD_DEFINITIONS: [`This product has no options set up yet, so it can't be quoted. Please choose another product.`, 'WARNING', 'catalogue'],\n  PRICING_NOT_FOUND:    [`There's no active price for this combination yet. Please try another option, or ask the pricing team.`, 'WARNING', 'pricing'],\n  BAD_RESPONSE:         [`The pricing system returned an incomplete result. Support has been alerted. ${saved}`, 'CRITICAL', 'dev'],\n  UNEXPECTED_STATUS:    [`Something unexpected came back from the pricing system. Support has been alerted. ${saved}`, 'WARNING', 'dev'],\n  TRANSCRIPTION_FAILED: [`I couldn't understand that voice note. Please type it or record it again. ${saved}`, 'WARNING', 'dev'],\n  TRANSCRIPTION_BUSY:   [`Voice notes are busy right now. Please type your message or try again in a minute. ${saved}`, 'WARNING', 'dev'],\n  EMPTY_TRANSCRIPT:     [`I couldn't hear any clear speech. Please record again closer to the microphone, or type it.`, null, null],\n  AUDIO_TOO_LARGE:      [`That voice note is too long. Please keep it under 60 seconds.`, null, null],\n  BAD_AUDIO:            [`That file isn't a voice recording I can use. Please record again or type your message.`, null, null],\n  PROCESSING_ERROR:     [`Sorry, I couldn't process that. Please send your last message again. ${saved}`, 'WARNING', 'dev'],\n};\nconst [reply, severity, team] = map[info.errorClass] ?? map.PROCESSING_ERROR;\n\nreturn [{ json: {\n  state: turn.state ?? null,   // null = keep the saved answers as they are\n  reply,\n  errorClass: info.errorClass,\n  alert: severity === null ? null : {\n    severity,\n    team,\n    errorClass: info.errorClass,\n    message: String(info.message ?? '').slice(0, 500),\n    httpStatus: info.status ?? null,\n    attempts: info.attempts ?? null,\n    apiPath: info.path ?? null,\n    correlationId: turn.correlationId,\n    userName: turn.userName,\n    productSubType: turn.state?.subTypeCode ?? null,\n    occurredAt: new Date().toISOString(),\n  },\n} }];"
+      },
+      "id": "17722c7e-d717-40b1-81ee-f706f02636e5",
+      "name": "Handle Error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3100,
+        620
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// The turn: from Init Turn, or (if it never ran, e.g. transcription failed) a minimal one\nconst turn = ($('Init Turn').isExecuted ? $('Init Turn').first(0)?.json : null) ?? (() => {\n  const b = $('Webhook').first(0).json.body || {};\n  const sid = b.sessionId || 'missing-session';\n  return { sessionId: sid, correlationId: `${sid}-${Date.now()}`, userName: 'unknown', state: null };\n})();\n// first(0) = the node's SUCCESS output. Without the 0, n8n may read the error output\n// (because that one is wired to this node) and find nothing there.\nconst isVoice = $('Prepare Audio').isExecuted;\nconst transcript = $('Use Transcript').isExecuted ? ($('Use Transcript').first(0)?.json?.transcript ?? null) : null;\nconst j = $input.first().json;\nconst state = j.state !== undefined ? j.state : (turn.state ?? null);\n\nreturn [{ json: {\n  sessionId: turn.sessionId,\n  stateJson: JSON.stringify(state),        // \"null\" = leave the saved state unchanged\n  response: {\n    reply: j.reply ?? j.quickReply ?? '',\n    stage: state?.stage ?? 'collecting',\n    price: j.price ?? null,\n    form: j.form ?? j.quickForm ?? null,   // buttons / boxes for the answer\n    alert: j.alert ?? null,\n    errorClass: j.errorClass ?? null,\n    inputType: isVoice ? 'voice' : 'text',\n    transcript,                            // what was heard, shown in the chat\n    correlationId: turn.correlationId,\n  },\n} }];"
+      },
+      "id": "b62dba46-5ba9-4728-870d-113ccf7ae123",
+      "name": "Prepare Reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3340,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO quote_sessions (session_id, state, updated_at)\nVALUES ($1, COALESCE(NULLIF($2, 'null')::jsonb, '{}'::jsonb), now())\nON CONFLICT (session_id)\nDO UPDATE SET state = COALESCE(NULLIF($2, 'null')::jsonb, quote_sessions.state),\n              updated_at = now();",
+        "options": {
+          "queryReplacement": "={{ [ $json.sessionId, $json.stateJson ] }}"
+        }
+      },
+      "id": "a3ceb19d-62a1-46de-873d-c941596e599f",
+      "name": "Save State",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        3560,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($('Prepare Reply').first().json.response) }}",
+        "options": {}
+      },
+      "id": "99d183cb-3c96-4dd4-b91a-370b52af7f76",
+      "name": "Send Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        3780,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "99e2d103-a193-408a-bbaf-facfcec23b10",
+              "leftValue": "={{ $json.quickReply || '' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "591c548f-4db5-4df9-a4f3-5b9abcc7e803",
+      "name": "Quick reply?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        660,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "0e3fcaa9-f5e8-48e7-a647-3d7cc3342c66",
+              "leftValue": "={{ $('Init Turn').first(0).json.formInput ? 'yes' : '' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "07e455b3-8611-4b5e-a4b1-f4374eeb7de4",
+      "name": "Tapped answers?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2220,
+        300
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Is voice?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is voice?": {
+      "main": [
+        [
+          {
+            "node": "Prepare Audio",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Load State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Audio": {
+      "main": [
+        [
+          {
+            "node": "Transcribe",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Handle Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Transcribe": {
+      "main": [
+        [
+          {
+            "node": "Use Transcript",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Use Transcript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Use Transcript": {
+      "main": [
+        [
+          {
+            "node": "Load State",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Handle Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load State": {
+      "main": [
+        [
+          {
+            "node": "Init Turn",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Init Turn": {
+      "main": [
+        [
+          {
+            "node": "Quick reply?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Product Types": {
+      "main": [
+        [
+          {
+            "node": "Product known?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Handle Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Product known?": {
+      "main": [
+        [
+          {
+            "node": "Get Field Definitions",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Extract Product",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Product": {
+      "main": [
+        [
+          {
+            "node": "Check Product",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Handle Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini (Product)": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Extract Product",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Product": {
+      "main": [
+        [
+          {
+            "node": "Product OK?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Product OK?": {
+      "main": [
+        [
+          {
+            "node": "Get Field Definitions",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Field Definitions": {
+      "main": [
+        [
+          {
+            "node": "Tapped answers?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Handle Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Fields": {
+      "main": [
+        [
+          {
+            "node": "Validate Attributes",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Handle Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini (Fields)": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Extract Fields",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Attributes": {
+      "main": [
+        [
+          {
+            "node": "Ready to price?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ready to price?": {
+      "main": [
+        [
+          {
+            "node": "Get Price",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Price": {
+      "main": [
+        [
+          {
+            "node": "Prepare Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Handle Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Handle Error": {
+      "main": [
+        [
+          {
+            "node": "Prepare Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Reply": {
+      "main": [
+        [
+          {
+            "node": "Save State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save State": {
+      "main": [
+        [
+          {
+            "node": "Send Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Quick reply?": {
+      "main": [
+        [
+          {
+            "node": "Prepare Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Get Product Types",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tapped answers?": {
+      "main": [
+        [
+          {
+            "node": "Validate Attributes",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Extract Fields",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "none"
+  },
+  "pinData": {},
+  "active": false
+}
